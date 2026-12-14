@@ -12,15 +12,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout DublerBeatboxProcessor::crea
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
 
-    params.push_back (std::make_unique<juce::AudioParameterBool> ("triggersOn", "Triggers", true));
+    params.push_back (std::make_unique<juce::AudioParameterBool> ("triggersOn", "Triggers", false));
     params.push_back (std::make_unique<juce::AudioParameterFloat> ("trigSens", "Trigger Sensitivity", 0.01f, 0.50f, 0.08f));
     params.push_back (std::make_unique<juce::AudioParameterBool> ("pitchOn", "Pitch", true));
-    params.push_back (std::make_unique<juce::AudioParameterFloat> ("inputThresh", "Input Level", 0.005f, 0.30f, 0.03f));
-    params.push_back (std::make_unique<juce::AudioParameterFloat> ("stickiness", "Stickiness", 0.0f, 1.0f, 0.4f));
+    params.push_back (std::make_unique<juce::AudioParameterFloat> ("inputThresh", "Input Level", 0.005f, 0.30f, 0.025f));
+    params.push_back (std::make_unique<juce::AudioParameterFloat> ("stickiness", "Stickiness", 0.0f, 1.0f, 0.35f));
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("rootKey", "Key",
-        juce::StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 5));
+        juce::StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 0));
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("scaleType", "Scale",
-        juce::StringArray { "Chromatic", "Major", "Minor" }, 2));
+        juce::StringArray { "Chromatic", "Major", "Minor" }, 0));
     params.push_back (std::make_unique<juce::AudioParameterBool> ("chordsOn", "Chords", false));
     params.push_back (std::make_unique<juce::AudioParameterInt> ("octave", "Octave", -2, 2, 0));
 
@@ -33,6 +33,8 @@ void DublerBeatboxProcessor::prepareToPlay (double sampleRate, int)
     noteActive = false;
     lastSentNote = -1;
     cooldown = 0;
+    ringBuffer.fill (0.0f);
+    ringWritePos = 0;
 }
 
 void DublerBeatboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
@@ -40,6 +42,12 @@ void DublerBeatboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     midiMessages.clear();
     const int numSamples = buffer.getNumSamples();
     const float* data = buffer.getReadPointer (0);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        ringBuffer[ringWritePos] = data[i];
+        ringWritePos = (ringWritePos + 1) % ringSize;
+    }
 
     float rms = buffer.getRMSLevel (0, 0, numSamples);
     currentInputLevel.store (rms);
@@ -56,21 +64,18 @@ void DublerBeatboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     float envVal = juce::jlimit (0.0f, 1.0f, rms * 6.0f);
     envCC.store (envVal);
     if (envVal > 0.05f)
-    {
         midiMessages.addEvent (juce::MidiMessage::controllerEvent (1, 11, (int)(envVal * 127.0f)), 0);
-    }
 
     if (cooldown > 0)
         cooldown -= numSamples;
 
-    float activeThreshold = triggersEnabled ? trigSens : pitchThresh;
+    float activeThreshold = (triggersEnabled && !pitchEnabled) ? trigSens : pitchThresh;
 
-    if (rms > activeThreshold && !noteActive && cooldown <= 0)
+    if (triggersEnabled && !pitchEnabled)
     {
-        int velocity = juce::jlimit (45, 127, (int)(rms * 450.0f));
-
-        if (triggersEnabled && !pitchEnabled)
+        if (rms > activeThreshold && !noteActive && cooldown <= 0)
         {
+            int velocity = juce::jlimit (50, 127, (int)(rms * 450.0f));
             int pad = detectPercussionPad (data, numSamples);
             const int gmDrumNotes[8] = { 36, 38, 42, 39, 51, 50, 63, 56 };
             int note = gmDrumNotes[pad];
@@ -81,43 +86,56 @@ void DublerBeatboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             noteActive = true;
             cooldown = (int)(sr * 0.065);
         }
-        else if (pitchEnabled)
+        else if (rms < (activeThreshold * 0.55f) && noteActive)
         {
-            int detected = detectPitchMidi (data, numSamples);
-            if (detected > 0)
-            {
-                int quantized = quantizeToScale (detected + (octave * 12), rootKey, scaleType, false);
-                quantized = juce::jlimit (24, 108, quantized);
-
-                midiMessages.addEvent (juce::MidiMessage::noteOn (1, quantized, (juce::uint8)velocity), 0);
-
-                if (chordsOn)
-                {
-                    int third = quantizeToScale (quantized + 4, rootKey, scaleType, false);
-                    int fifth = quantizeToScale (quantized + 7, rootKey, scaleType, false);
-                    midiMessages.addEvent (juce::MidiMessage::noteOn (1, third, (juce::uint8)(velocity * 0.85f)), 0);
-                    midiMessages.addEvent (juce::MidiMessage::noteOn (1, fifth, (juce::uint8)(velocity * 0.85f)), 0);
-                }
-
-                lastSentNote = quantized;
-                activeMidiNote.store (quantized);
-                activePitchClass.store (quantized % 12);
-                noteActive = true;
-                cooldown = (int)(sr * 0.05);
-            }
+            midiMessages.addEvent (juce::MidiMessage::allNotesOff (10), 0);
+            noteActive = false;
+            lastSentNote = -1;
+            activeTriggerPad.store (-1);
         }
     }
-    else if (rms < (activeThreshold * 0.55f) && noteActive)
+    else if (pitchEnabled)
     {
-        if (lastSentNote > 0)
+        if (rms > activeThreshold)
+        {
+            int detected = detectPitchYin();
+            if (detected > 0)
+            {
+                int quantized = quantizeToScale (detected + (octave * 12), rootKey, scaleType);
+                quantized = juce::jlimit (24, 108, quantized);
+
+                if (!noteActive || (quantized != lastSentNote && cooldown <= 0))
+                {
+                    if (noteActive && lastSentNote > 0)
+                        midiMessages.addEvent (juce::MidiMessage::allNotesOff (1), 0);
+
+                    int velocity = juce::jlimit (55, 127, (int)(rms * 450.0f));
+                    midiMessages.addEvent (juce::MidiMessage::noteOn (1, quantized, (juce::uint8)velocity), 0);
+
+                    if (chordsOn)
+                    {
+                        int third = quantizeToScale (quantized + 4, rootKey, scaleType);
+                        int fifth = quantizeToScale (quantized + 7, rootKey, scaleType);
+                        midiMessages.addEvent (juce::MidiMessage::noteOn (1, third, (juce::uint8)(velocity * 0.85f)), 0);
+                        midiMessages.addEvent (juce::MidiMessage::noteOn (1, fifth, (juce::uint8)(velocity * 0.85f)), 0);
+                    }
+
+                    lastSentNote = quantized;
+                    activeMidiNote.store (quantized);
+                    activePitchClass.store (quantized % 12);
+                    noteActive = true;
+                    cooldown = (int)(sr * 0.035);
+                }
+            }
+        }
+        else if (rms < (activeThreshold * 0.6f) && noteActive)
         {
             midiMessages.addEvent (juce::MidiMessage::allNotesOff (1), 0);
-            midiMessages.addEvent (juce::MidiMessage::allNotesOff (10), 0);
+            noteActive = false;
+            lastSentNote = -1;
+            activeMidiNote.store (-1);
+            activePitchClass.store (-1);
         }
-        noteActive = false;
-        lastSentNote = -1;
-        activeTriggerPad.store (-1);
-        activeMidiNote.store (-1);
     }
 
     buffer.clear();
@@ -141,27 +159,68 @@ int DublerBeatboxProcessor::detectPercussionPad (const float* data, int numSampl
     return 2;
 }
 
-int DublerBeatboxProcessor::detectPitchMidi (const float* data, int numSamples)
+int DublerBeatboxProcessor::detectPitchYin()
 {
-    int minP = (int)(sr / 850.0);
-    int maxP = (int)(sr / 75.0);
-    if (maxP >= numSamples / 2) return 60;
+    constexpr int halfSize = ringSize / 2;
+    std::array<float, halfSize> yinBuffer {};
 
-    int bestP = -1;
-    float maxCorr = 0.0f;
-    for (int p = minP; p <= maxP; ++p)
+    std::array<float, ringSize> window {};
+    for (int i = 0; i < ringSize; ++i)
+        window[i] = ringBuffer[(ringWritePos + i) % ringSize];
+
+    int minTau = juce::jmax (16, (int)(sr / 900.0));
+    int maxTau = juce::jmin (halfSize - 1, (int)(sr / 65.0));
+
+    for (int tau = 1; tau <= maxTau; ++tau)
     {
-        float corr = 0.0f;
-        for (int i = 0; i < numSamples - p; ++i)
-            corr += data[i] * data[i + p];
-        if (corr > maxCorr) { maxCorr = corr; bestP = p; }
+        float sum = 0.0f;
+        for (int i = 0; i < halfSize; ++i)
+        {
+            float delta = window[i] - window[i + tau];
+            sum += delta * delta;
+        }
+        yinBuffer[tau] = sum;
     }
-    if (bestP <= 0) return -1;
-    double freq = sr / (double)bestP;
+
+    yinBuffer[0] = 1.0f;
+    float runningSum = 0.0f;
+    for (int tau = 1; tau <= maxTau; ++tau)
+    {
+        runningSum += yinBuffer[tau];
+        yinBuffer[tau] *= (tau / runningSum);
+    }
+
+    int bestTau = -1;
+    const float threshold = 0.18f;
+    for (int tau = minTau; tau <= maxTau; ++tau)
+    {
+        if (yinBuffer[tau] < threshold)
+        {
+            while (tau + 1 <= maxTau && yinBuffer[tau + 1] < yinBuffer[tau])
+                tau++;
+            bestTau = tau;
+            break;
+        }
+    }
+
+    if (bestTau <= 0) return -1;
+
+    float betterTau = (float)bestTau;
+    if (bestTau > 1 && bestTau < maxTau)
+    {
+        float s0 = yinBuffer[bestTau - 1];
+        float s1 = yinBuffer[bestTau];
+        float s2 = yinBuffer[bestTau + 1];
+        float denom = 2.0f * (2.0f * s1 - s2 - s0);
+        if (std::abs (denom) > 1e-6f)
+            betterTau += (s2 - s0) / denom;
+    }
+
+    double freq = sr / (double)betterTau;
     return (int)std::round (69.0 + 12.0 * std::log2 (freq / 440.0));
 }
 
-int DublerBeatboxProcessor::quantizeToScale (int note, int root, int scaleType, bool)
+int DublerBeatboxProcessor::quantizeToScale (int note, int root, int scaleType)
 {
     if (scaleType == 0) return note;
     const int majorIntervals[7] = { 0, 2, 4, 5, 7, 9, 11 };
