@@ -3,6 +3,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <atomic>
+#include <vector>
 
 class DublerBeatboxProcessor : public juce::AudioProcessor
 {
@@ -48,9 +49,14 @@ private:
     int lastSentNote = -1;
     int cooldown = 0;
 
+    // Búfer circular de 2048 muestras para detectar notas graves y agudas con precisión
+    static constexpr int ringSize = 2048;
+    std::array<float, ringSize> ringBuffer {};
+    int ringWritePos = 0;
+
     int detectPercussionPad (const float* data, int numSamples);
-    int detectPitchMidi (const float* data, int numSamples);
-    int quantizeToScale (int midiNote, int rootKey, int scaleType, bool chordsEnabled);
+    int detectPitchYin();
+    int quantizeToScale (int midiNote, int rootKey, int scaleType);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DublerBeatboxProcessor)
 };
